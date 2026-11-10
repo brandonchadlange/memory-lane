@@ -2,7 +2,7 @@
 
 import Image from 'next/image'
 import Link from 'next/link'
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import type { MemoryBook, MemoryMoment } from '@/sanity/lib/books'
 
 type Stage = 'cover' | 'story' | 'end'
@@ -10,6 +10,8 @@ type Stage = 'cover' | 'story' | 'end'
 type Player = {
   playVideo: () => void
   pauseVideo: () => void
+  unMute: () => void
+  setVolume: (volume: number) => void
   destroy: () => void
 }
 
@@ -26,6 +28,7 @@ declare global {
           events?: {
             onReady?: (event: { target: Player }) => void
             onError?: () => void
+            onAutoplayBlocked?: () => void
             onStateChange?: (event: { data: number }) => void
           }
         },
@@ -182,14 +185,12 @@ function Soundtrack({
   playing,
   songError,
   onToggle,
-  hostRef,
 }: {
   songName: string
   youtubeId: string
   playing: boolean
   songError: boolean
   onToggle: () => void
-  hostRef: RefObject<HTMLDivElement | null>
 }) {
   const className = 'absolute right-4 bottom-24 z-30 flex w-28 flex-col items-center gap-1.5 text-white no-underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white'
   const face = (
@@ -223,23 +224,36 @@ function Soundtrack({
           {face}
         </button>
       )}
-      {/* YouTube replaces this node with an iframe. Keep a real size so the song can start, and hide the picture. */}
-      <div inert aria-hidden="true" className="pointer-events-none absolute top-0 left-0 h-[135px] w-[240px] overflow-hidden opacity-0">
-        <div ref={hostRef} />
-      </div>
     </>
   )
 }
 
+// Kept mounted from the cover onward. YouTube replaces the inner node, so this must not re-render.
+const SongHost = memo(function SongHost({
+  hostRef,
+  wrapRef,
+}: {
+  hostRef: RefObject<HTMLDivElement | null>
+  wrapRef: RefObject<HTMLDivElement | null>
+}) {
+  return (
+    <div ref={wrapRef} aria-hidden="true" className="pointer-events-none fixed top-0 left-0 z-0 h-[200px] w-[200px] overflow-hidden opacity-0">
+      <div ref={hostRef} />
+    </div>
+  )
+})
+
 export function MemoryViewer({ book }: { book: MemoryBook }) {
   const [stage, setStage] = useState<Stage>('cover')
   const [index, setIndex] = useState(0)
-  const [paused, setPaused] = useState(false)
+  const [paused, setPaused] = useState(true)
   const [songError, setSongError] = useState(false)
   const playerRef = useRef<Player | null>(null)
   const hostRef = useRef<HTMLDivElement>(null)
+  const songWrapRef = useRef<HTMLDivElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const musicWanted = useRef(true)
+  const playWhenReady = useRef(false)
   const starting = useRef(false)
 
   const moment = stage === 'story' ? storyMoment(book, index) : undefined
@@ -280,7 +294,7 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
   }, [move, stage])
 
   useEffect(() => {
-    if (stage === 'cover' || !book.youtubeId || playerRef.current || starting.current) return
+    if (!book.youtubeId || playerRef.current || starting.current) return
     const host = hostRef.current
     if (!host) return
     const videoId = book.youtubeId
@@ -294,11 +308,11 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
           return
         }
         playerRef.current = new window.YT.Player(hostRef.current, {
-          width: '240',
-          height: '135',
+          width: '200',
+          height: '200',
           videoId,
           playerVars: {
-            autoplay: 1,
+            autoplay: 0,
             controls: 0,
             rel: 0,
             playsinline: 1,
@@ -308,10 +322,16 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
           },
           events: {
             onReady: (event) => {
+              const frame = songWrapRef.current?.querySelector('iframe')
+              if (frame) frame.tabIndex = -1
+              if (!playWhenReady.current) return
+              playWhenReady.current = false
+              event.target.unMute()
+              event.target.setVolume(100)
               event.target.playVideo()
-              setPaused(false)
             },
             onError: () => setSongError(true),
+            onAutoplayBlocked: () => setPaused(true),
             onStateChange: (event) => {
               if (event.data === 1) setPaused(false)
               if (event.data === 2) setPaused(true)
@@ -328,7 +348,7 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
       cancelled = true
       if (!playerRef.current) starting.current = false
     }
-  }, [book.youtubeId, stage])
+  }, [book.youtubeId])
 
   useEffect(() => {
     return () => {
@@ -363,26 +383,38 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
     }
   }, [stage, moment?._key, moment?.kind])
 
+  function playSong() {
+    musicWanted.current = true
+    const player = playerRef.current
+    if (!player) {
+      playWhenReady.current = true
+      return
+    }
+    playWhenReady.current = false
+    player.unMute()
+    player.setVolume(100)
+    player.playVideo()
+  }
+
   function openMemory() {
     setIndex(0)
     setStage(book.moments.length > 0 ? 'story' : 'end')
+    playSong()
   }
 
   function toggleMusic() {
-    const player = playerRef.current
-    if (!player) return
     if (paused) {
-      musicWanted.current = true
       videoRef.current?.pause()
-      player.playVideo()
+      playSong()
       return
     }
     musicWanted.current = false
-    player.pauseVideo()
+    playWhenReady.current = false
+    playerRef.current?.pauseVideo()
   }
 
   function resumeSongAfterVideo() {
-    if (musicWanted.current) playerRef.current?.playVideo()
+    if (musicWanted.current) playSong()
   }
 
   function syncSongWithVideo() {
@@ -397,6 +429,7 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
 
   if (stage === 'cover') {
     return (
+      <>
       <section className="relative min-h-dvh bg-night text-white">
         <Image
           src={book.cover.url}
@@ -422,12 +455,15 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
           </button>
         </div>
       </section>
+      {book.youtubeId ? <SongHost hostRef={hostRef} wrapRef={songWrapRef} /> : null}
+    </>
     )
   }
 
   const playing = !paused && !songError
 
   return (
+    <>
     <section className="relative h-dvh overflow-hidden bg-night text-white">
       {stage === 'story' && moment ? (
         <>
@@ -527,9 +563,10 @@ export function MemoryViewer({ book }: { book: MemoryBook }) {
           playing={playing}
           songError={songError}
           onToggle={toggleMusic}
-          hostRef={hostRef}
         />
       ) : null}
     </section>
+    {book.youtubeId ? <SongHost hostRef={hostRef} wrapRef={songWrapRef} /> : null}
+    </>
   )
 }
